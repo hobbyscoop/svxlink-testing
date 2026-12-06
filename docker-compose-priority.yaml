@@ -1,0 +1,7 @@
+services:
+  svxlink:
+    image: ${SVXLINK_IMAGE:-svxlink:priority}
+  remote1:
+    image: ${SVXLINK_IMAGE:-svxlink:priority}
+  remote2:
+    image: ${SVXLINK_IMAGE:-svxlink:priority}

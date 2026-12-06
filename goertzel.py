@@ -105,8 +105,8 @@ if __name__ == '__main__':
             logging.debug("got {} bytes".format(len(data)))
             samples = convert_interleaved_to_windowed(data, WINDOW_SIZE)
 
-            result = goertzel(samples, SAMPLE_RATE, (200, 400), (500, 700))
-            freq = find_closest_number(result, [300, 600])
+            result = goertzel(samples, SAMPLE_RATE, (200, 400), (500, 700), (800, 1000))
+            freq = find_closest_number(result, [300, 600, 900])
             logging.debug("writing to file: {}".format(freq))
             with open("/audio", "a") as output:
                 # output.write("{} {}\n".format(datetime.now().timestamp(), freq))

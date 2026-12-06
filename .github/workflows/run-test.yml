@@ -11,6 +11,8 @@ on:
       - 'requirements.txt'
       - 'scripts/**'
       - 'tests/**'
+      - 'patches/**'
+      - '.github/workflows/**'
     branches:
       - main
   workflow_dispatch:
@@ -22,8 +24,7 @@ jobs:
       matrix:
         branch:
           - master
-          - hobbyscoop
-          - old
+          - priority
     timeout-minutes: 60
     runs-on: ubuntu-latest
 
@@ -35,9 +36,6 @@ jobs:
 
     - name: Build docker image
       run: scripts/build-images.sh ${{ matrix.branch }}
-
-    - name: Create IO
-      run: scripts/create-IO.sh
 
     - name: Setup python
       uses: actions/setup-python@v4

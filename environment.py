@@ -9,6 +9,7 @@ import os
 import logging
 import re
 import select
+from time import monotonic
 from subprocess import check_output, PIPE, Popen
 from threading import Thread
 from time import sleep
@@ -18,20 +19,23 @@ class Environment:
     remote_tones = {
         300: "remote1",
         600: "remote2",
+        900: "linked",
     }
     compose_logger_process = None
 
     def __init__(self):
         self.log = logging.getLogger(__class__.__name__)
         self.client = docker.from_env()
-        self.branch = os.environ.get("BRANCH", "hobbyscoop")
+        self.branch = os.environ.get("BRANCH", "priority")
+        self.compose = ["docker", "compose", "-p", "svxlink-testing", "-f", "docker-compose.yaml",
+                        "-f", f"docker-compose-{self.branch}.yaml"]
 
     def compose_logger(self):
         """
         prints the output of the containers into the log
         :return:
         """
-        with Popen(["docker-compose", "logs", "-f", "--no-color"], stdout=PIPE, universal_newlines=True) as proc:
+        with Popen(self.compose + ["logs", "-f", "--no-color"], stdout=PIPE, universal_newlines=True) as proc:
             self.log.info("Started log tailing")
             while proc.poll() is None:
                 # use select to check if there is data available to read
@@ -47,18 +51,18 @@ class Environment:
         :return:
         """
         self.log.info("starting instances")
-        if self.running > 0:
+        if self.containers:
             self.log.warning("instances already running, stopping them first")
             self.stop()
-        self.log.debug("running docker-compose up -d")
-        check_output(["docker-compose", "-f", "docker-compose.yaml", "-f", "docker-compose-{}.yaml".format(self.branch), "up", "-d", "remote1"])
-        check_output(["docker-compose", "-f", "docker-compose.yaml", "-f", "docker-compose-{}.yaml".format(self.branch), "up", "-d", "remote2"])
-        check_output(["docker-compose", "-f", "docker-compose.yaml", "-f", "docker-compose-{}.yaml".format(self.branch), "up", "-d", "svxlink"])
-        self.compose_logger_process = Thread(target=self.compose_logger)
-        self.compose_logger_process.start()
+        for name in ("state", "ptt", "audio", "log"):
+            open(name, "w").close()
+        check_output(self.compose + ["up", "-d", "remote1", "remote2"])
+        check_output(self.compose + ["up", "-d", "svxlink"])
+        deadline = monotonic() + 15
         while self.running != 3:
-            self.log.debug("waiting for containers to start...")
-            sleep(1)
+            if monotonic() >= deadline:
+                raise RuntimeError("Timed out waiting for test containers")
+            sleep(0.1)
 
         # start sidecars
         self.start_pty_forwarder("state")
@@ -66,24 +70,25 @@ class Environment:
         self.containers["svxlink"].exec_run("/usr/bin/python3 /goertzel.py", detach=True)
 
         self.log.info("waiting for remotes to connect")
-        if not self.wait_for_find_in_logs("svxlink", "172.17.0.1:5211: RemoteTrx protocol", 5):
-            self.log.error("timeout waiting for remote1 to connect to svxlink")
-            return False
-        if not self.wait_for_find_in_logs("svxlink", "172.17.0.1:5212: RemoteTrx protocol", 5):
-            self.log.error("timeout waiting for remote1 to connect to svxlink")
-            return False
+        for remote in ("remote1", "remote2"):
+            networks = self.containers[remote].attrs["NetworkSettings"]["Networks"]
+            address = next(iter(networks.values()))["IPAddress"]
+            if not self.wait_for_find_in_logs("svxlink", f"{address}:5210: RemoteTrx protocol", 10):
+                self.stop()
+                return False
         self.log.info("startup done")
         return True
 
     def find_in_logs(self, container: str, term: str):
-        logs = check_output(["docker-compose", "logs", "--no-color", "--no-log-prefix", container])
-        return logs.find(bytes(term, 'utf-8'))
+        logs = check_output(self.compose + ["logs", "--no-color", "--no-log-prefix", container])
+        return bytes(term, 'utf-8') in logs
 
     def wait_for_find_in_logs(self, container: str, term: str, timeout: int):
         start = datetime.now()
         while (datetime.now() - start).seconds < timeout:
             if self.find_in_logs(container, term):
                 return True
+            sleep(0.01)
         return False
 
     @property
@@ -96,7 +101,7 @@ class Environment:
 
     def stop(self):
         self.log.info("stopping instances")
-        check_output(["docker-compose", "down"])
+        check_output(self.compose + ["down"])
 
     @property
     def containers(self):
@@ -104,10 +109,10 @@ class Environment:
         presents a dict of containers, indexed by their names
         :return:
         """
-        containers = self.client.containers.list()
+        containers = self.client.containers.list(all=True, filters={"label": "com.docker.compose.project=svxlink-testing"})
         result = dict()
         for container in containers:
-            result[container.name] = container
+            result[container.labels["com.docker.compose.service"]] = container
         return result
 
     def start_pty_forwarder(self, name):
@@ -180,6 +185,7 @@ class Environment:
         while (datetime.now() - start).seconds < timeout:
             if self.ptt_state == state:
                 return True
+            sleep(0.01)
         return False
 
     def parse_old_state(self, data):
@@ -236,16 +242,13 @@ class Environment:
         """
 
         with open("state", "r") as state_file:
-            state_raw = state_file.read()
-            if len(state_raw) < 1:
-                # no data at all yet
-                return {}
-            if state_raw[-1] != '\n':
-                # last line isn't complete, take the one before
-                state_raw = state_raw.splitlines()[-2]
-            else:
-                state_raw = state_raw.splitlines()[-1]
-        timestamp, _, state_json = state_raw.split(' ', 2)
+            data = state_file.read()
+        # Ignore the last record if its write is still in progress.
+        lines = data[:data.rfind("\n") + 1].splitlines()
+        voter_lines = [line for line in lines if " Voter:sql_state " in line]
+        if not voter_lines:
+            return {}
+        timestamp, _, state_json = voter_lines[-1].split(" ", 2)
         try:
             state = json.loads(state_json)
         except Exception as e:
@@ -272,6 +275,7 @@ class Environment:
         while (datetime.now() - start).seconds < timeout:
             if self.voter_state.get(name, {}).get(state) == expected:
                 return True
+            sleep(0.01)
         return False
 
     @property
@@ -297,6 +301,7 @@ class Environment:
         while (datetime.now() - start).seconds < timeout:
             if self.active_remote_by_tone == name:
                 return True
+            sleep(0.01)
         return False
 
 
